@@ -1,0 +1,496 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#091321">
+<title>Keane Security Camera</title>
+
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;background:#091321;color:#edf4ff;
+ font-family:Arial,sans-serif;
+}
+header{
+ padding:18px;background:#101e32;
+ border-bottom:1px solid #30435e;
+ display:flex;justify-content:space-between;align-items:center;
+}
+header h2{margin:0;font-size:19px}
+.status{color:#39db91;font-size:12px}
+main{max-width:950px;margin:auto;padding:20px}
+.tabs{display:flex;gap:10px;margin:20px 0}
+button{
+ padding:13px;border:0;border-radius:9px;
+ font-weight:bold;cursor:pointer;
+}
+.tab{flex:1;background:#1b304b;color:white}
+.tab.active{background:#167fc1}
+.primary{background:#168bc7;color:white;width:100%;margin-top:10px}
+.stop{background:#8b2638;color:white;width:100%;margin-top:10px}
+.secondary{background:#293d59;color:white;width:100%;margin-top:10px}
+.panel{
+ background:#14243a;padding:17px;border-radius:14px;
+ border:1px solid #30435e;margin-bottom:15px;
+}
+h3{margin-top:0}
+input{
+ width:100%;padding:13px;margin:7px 0 14px;
+ background:#091321;color:white;
+ border:1px solid #405775;border-radius:8px;
+}
+video{
+ width:100%;background:#02060b;
+ border-radius:10px;aspect-ratio:16/9;
+ object-fit:contain;
+}
+label{font-size:13px;color:#b9c9dc}
+.hidden{display:none}
+.notice{
+ background:#091321;padding:12px;
+ border-radius:8px;margin-top:12px;
+ color:#b9c9dc;font-size:13px;
+}
+.alert{
+ display:none;background:#681c2b;
+ padding:15px;border-radius:10px;
+ margin-top:12px;
+}
+.alert.show{display:block}
+input[type=range]{padding:0}
+</style>
+</head>
+
+<body>
+<header>
+ <h2>📹 KEANE SECURITY</h2>
+ <span class="status" id="systemStatus">STANDBY</span>
+</header>
+
+<main>
+ <h1>Security Camera</h1>
+ <p>Remote camera monitoring system</p>
+
+ <div class="tabs">
+  <button class="tab active" id="cameraTab">📱 Camera</button>
+  <button class="tab" id="monitorTab">🖥️ Monitor</button>
+ </div>
+
+ <section id="cameraPage">
+  <div class="panel">
+   <h3>Camera monitoring</h3>
+   <video id="localVideo" autoplay muted playsinline></video>
+   <label>Camera room name</label>
+   <input id="room" value="HomeCamera">
+   <label>Shared camera password</label>
+   <input id="password" type="password" placeholder="Your camera password">
+   <button class="primary" id="startCamera">START CAMERA</button>
+   <button class="stop" id="stopCamera">STOP CAMERA</button>
+   <div class="notice" id="cameraStatus">Camera is offline.</div>
+  </div>
+ </section>
+
+ <section id="monitorPage" class="hidden">
+  <div class="panel">
+   <h3>Live remote camera</h3>
+   <video id="remoteVideo" autoplay playsinline></video>
+   <label>Camera room name</label>
+   <input id="monitorRoom" placeholder="HomeCamera">
+   <label>Shared camera password</label>
+   <input id="monitorPassword" type="password">
+   <button class="primary" id="connect">CONNECT TO CAMERA</button>
+   <button class="secondary" id="disconnect">DISCONNECT</button>
+   <div class="notice" id="monitorStatus">Not connected.</div>
+  </div>
+
+  <div class="panel">
+   <h3>🚨 Movement detection</h3>
+   <label>Movement sensitivity: <span id="sensitivityText">8%</span></label>
+   <input id="sensitivity" type="range" min="2" max="25" value="8">
+   <label>Alarm volume: <span id="volumeText">85%</span></label>
+   <input id="volume" type="range" min="10" max="100" value="85">
+   <button class="secondary" id="testAlarm">TEST ALARM</button>
+   <button class="secondary" id="fullscreen">FULLSCREEN</button>
+
+   <div class="alert" id="alarmBox">
+    <h2>🚨 MOVEMENT DETECTED!</h2>
+    <button class="stop" id="silence">SILENCE ALARM</button>
+   </div>
+  </div>
+ </section>
+</main>
+
+<script type="module">
+import {initializeApp}
+ from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
+import {getAuth,signInWithCustomToken}
+ from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
+import {getDatabase,ref,set,push,onValue,serverTimestamp}
+ from "https://www.gstatic.com/firebasejs/10.14.1/firebase-database.js";
+
+const $=id=>document.getElementById(id);
+
+let app,auth,db,peer,stream,call;
+let roomKey,alarmRef,cameraRef;
+let motionTimer,previousPixels;
+let audioContext,alarmActive=false;
+let lastAlarm=0;
+let sensitivity=8,volume=.85;
+let alarmInterval;
+
+function status(id,message){
+ $(id).textContent=message;
+}
+
+function switchPage(camera){
+ $("cameraPage").classList.toggle("hidden",!camera);
+ $("monitorPage").classList.toggle("hidden",camera);
+ $("cameraTab").classList.toggle("active",camera);
+ $("monitorTab").classList.toggle("active",!camera);
+}
+
+$("cameraTab").onclick=()=>switchPage(true);
+$("monitorTab").onclick=()=>switchPage(false);
+
+function cleanRoom(value){
+ return value.trim().toLowerCase().replace(/[^a-z0-9_-]/g,"").slice(0,40);
+}
+
+async function authenticate(room,password){
+ if(room.length<3)throw Error("Room name must have at least 3 characters.");
+ if(password.length<10)throw Error("Password must have at least 10 characters.");
+
+ if(!app){
+  const response=await fetch("/.netlify/functions/config");
+  if(!response.ok)throw Error("Firebase configuration is unavailable.");
+  const config=await response.json();
+  app=initializeApp(config);
+  auth=getAuth(app);
+  db=getDatabase(app);
+ }
+
+ const response=await fetch("/.netlify/functions/session",{
+  method:"POST",
+  headers:{"Content-Type":"application/json"},
+  body:JSON.stringify({room,password})
+ });
+
+ const result=await response.json();
+ if(!response.ok)throw Error(result.error||"Authentication failed.");
+
+ await signInWithCustomToken(auth,result.token);
+ roomKey=result.roomKey;
+ return roomKey;
+}
+
+function makePeer(){
+ return new Promise((resolve,reject)=>{
+  const p=new Peer(undefined,{debug:1});
+  p.on("open",()=>resolve(p));
+  p.on("error",reject);
+ });
+}
+
+async function audioReady(){
+ const AC=window.AudioContext||window.webkitAudioContext;
+ if(!AC)return;
+ if(!audioContext)audioContext=new AC();
+ if(audioContext.state==="suspended")await audioContext.resume();
+}
+
+function stopAlarm(){
+ alarmActive=false;
+ clearInterval(alarmInterval);
+ $("alarmBox").classList.remove("show");
+}
+
+async function soundAlarm(){
+ await audioReady();
+ if(!audioContext)return;
+ stopAlarm();
+ alarmActive=true;
+ $("alarmBox").classList.add("show");
+
+ const play=()=>{
+  if(!alarmActive)return;
+  const t=audioContext.currentTime;
+
+  [520,760].forEach(freq=>{
+   const oscillator=audioContext.createOscillator();
+   const gain=audioContext.createGain();
+
+   oscillator.type="sawtooth";
+   oscillator.frequency.setValueAtTime(freq,t);
+   oscillator.frequency.linearRampToValueAtTime(freq+200,t+.4);
+   oscillator.frequency.linearRampToValueAtTime(freq,t+.8);
+
+   gain.gain.setValueAtTime(volume*.2,t);
+   gain.gain.setValueAtTime(volume*.2,t+.6);
+   gain.gain.linearRampToValueAtTime(0,t+.85);
+
+   oscillator.connect(gain);
+   gain.connect(audioContext.destination);
+   oscillator.start(t);
+   oscillator.stop(t+.86);
+  });
+ };
+
+ play();
+ alarmInterval=setInterval(play,900);
+ setTimeout(stopAlarm,10000);
+}
+
+$("silence").onclick=stopAlarm;
+$("testAlarm").onclick=soundAlarm;
+
+$("volume").oninput=e=>{
+ volume=Number(e.target.value)/100;
+ $("volumeText").textContent=e.target.value+"%";
+};
+
+$("sensitivity").oninput=e=>{
+ sensitivity=Number(e.target.value);
+ $("sensitivityText").textContent=e.target.value+"%";
+};
+
+async function movementDetected(){
+ if(Date.now()-lastAlarm<10000)return;
+ lastAlarm=Date.now();
+
+ await soundAlarm();
+
+ if(alarmRef){
+  await push(alarmRef,{
+   type:"movement",
+   createdAt:Date.now()
+  });
+ }
+
+ status("cameraStatus","Movement detected! Alarm activated.");
+}
+
+function startMovementDetection(){
+ const canvas=document.createElement("canvas");
+ canvas.width=160;
+ canvas.height=90;
+ const ctx=canvas.getContext("2d",{willReadFrequently:true});
+
+ clearInterval(motionTimer);
+ previousPixels=null;
+
+ motionTimer=setInterval(()=>{
+  const video=$("localVideo");
+  if(video.readyState<2||!video.videoWidth)return;
+
+  try{
+   ctx.drawImage(video,0,0,160,90);
+   const pixels=ctx.getImageData(0,0,160,90).data;
+
+   if(!previousPixels){
+    previousPixels=new Uint8ClampedArray(pixels);
+    return;
+   }
+
+   let changed=0,total=0;
+
+   for(let i=0;i<pixels.length;i+=16){
+    const difference=
+     Math.abs(pixels[i]-previousPixels[i])+
+     Math.abs(pixels[i+1]-previousPixels[i+1])+
+     Math.abs(pixels[i+2]-previousPixels[i+2]);
+
+    if(difference>95)changed++;
+    total++;
+   }
+
+   const percentage=changed/total*100;
+   previousPixels=new Uint8ClampedArray(pixels);
+
+   if(percentage>=sensitivity)movementDetected();
+  }catch(error){
+   console.error(error);
+  }
+ },250);
+}
+
+async function startCamera(){
+ $("startCamera").disabled=true;
+
+ try{
+  await audioReady();
+
+  const room=cleanRoom($("room").value);
+  await authenticate(room,$("password").value);
+
+  status("cameraStatus","Requesting camera permission...");
+
+  stream=await navigator.mediaDevices.getUserMedia({
+   video:{
+    facingMode:{ideal:"environment"},
+    width:{ideal:1280},
+    height:{ideal:720}
+   },
+   audio:false
+  });
+
+  $("localVideo").srcObject=stream;
+
+  peer=await makePeer();
+
+  cameraRef=ref(db,`rooms/${roomKey}/camera`);
+  alarmRef=ref(db,`rooms/${roomKey}/alarms`);
+
+  await set(cameraRef,{
+   peerId:peer.id,
+   online:true,
+   updatedAt:serverTimestamp()
+  });
+
+  peer.on("call",incoming=>{
+   incoming.answer(stream);
+  });
+
+  peer.on("error",error=>{
+   status("cameraStatus","Connection error: "+error.type);
+  });
+
+  startMovementDetection();
+
+  status("cameraStatus","Camera live and ready for connection.");
+  $("systemStatus").textContent="CAMERA LIVE";
+
+ }catch(error){
+  console.error(error);
+  status("cameraStatus",error.message);
+  $("startCamera").disabled=false;
+ }
+}
+
+async function stopCamera(){
+ clearInterval(motionTimer);
+ stopAlarm();
+
+ if(cameraRef){
+  try{
+   await set(cameraRef,{
+    online:false,
+    updatedAt:serverTimestamp()
+   });
+  }catch(e){}
+ }
+
+ if(peer){
+  peer.destroy();
+  peer=null;
+ }
+
+ if(stream){
+  stream.getTracks().forEach(track=>track.stop());
+  stream=null;
+ }
+
+ $("localVideo").srcObject=null;
+ $("startCamera").disabled=false;
+ $("systemStatus").textContent="STANDBY";
+ status("cameraStatus","Camera stopped.");
+}
+
+$("startCamera").onclick=startCamera;
+$("stopCamera").onclick=stopCamera;
+
+async function connectMonitor(){
+ $("connect").disabled=true;
+
+ try{
+  await audioReady();
+
+  const room=cleanRoom($("monitorRoom").value);
+  await authenticate(room,$("monitorPassword").value);
+
+  const snapshot=await new Promise((resolve,reject)=>{
+   const camera=ref(db,`rooms/${roomKey}/camera`);
+   const unsubscribe=onValue(camera,s=>{
+    unsubscribe();
+    resolve(s.val());
+   },{onlyOnce:true});
+
+   setTimeout(()=>{
+    unsubscribe();
+    reject(Error("Camera lookup timed out."));
+   },12000);
+  });
+
+  if(!snapshot||!snapshot.online||!snapshot.peerId){
+   throw Error("Camera is offline. Start the iPhone camera first.");
+  }
+
+  peer=await makePeer();
+
+  const dummy=document.createElement("canvas");
+  dummy.width=2;
+  dummy.height=2;
+  const dummyStream=dummy.captureStream(1);
+
+  call=peer.call(snapshot.peerId,dummyStream);
+
+  call.on("stream",remote=>{
+   $("remoteVideo").srcObject=remote;
+   $("remoteVideo").play().catch(()=>{});
+   status("monitorStatus","Live camera connected.");
+   $("systemStatus").textContent="MONITOR LIVE";
+  });
+
+  onValue(ref(db,`rooms/${roomKey}/alarms`),snapshot=>{
+   const events=snapshot.val();
+   if(!events)return;
+
+   const recent=Object.values(events).some(event=>
+    event&&event.type==="movement"&&
+    Date.now()-event.createdAt<12000
+   );
+
+   if(recent)soundAlarm();
+  });
+
+ }catch(error){
+  status("monitorStatus",error.message);
+  $("connect").disabled=false;
+ }
+}
+
+async function disconnectMonitor(){
+ stopAlarm();
+
+ if(call)call.close();
+ if(peer)peer.destroy();
+
+ call=null;
+ peer=null;
+
+ $("remoteVideo").srcObject=null;
+ $("connect").disabled=false;
+ $("systemStatus").textContent="STANDBY";
+ status("monitorStatus","Disconnected.");
+}
+
+$("connect").onclick=connectMonitor;
+$("disconnect").onclick=disconnectMonitor;
+
+$("fullscreen").onclick=async()=>{
+ const video=$("remoteVideo");
+ if(video.requestFullscreen)await video.requestFullscreen();
+ else if(video.webkitEnterFullscreen)video.webkitEnterFullscreen();
+};
+
+window.addEventListener("pagehide",()=>{
+ clearInterval(motionTimer);
+ if(stream)stream.getTracks().forEach(t=>t.stop());
+ if(peer)peer.destroy();
+});
+</script>
+</body>
+</html>
