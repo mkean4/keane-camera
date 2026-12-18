@@ -1,0 +1,9 @@
+{
+  "name": "keane-security-camera",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "dependencies": {
+    "firebase-admin": "^13.0.0"
+  }
+}

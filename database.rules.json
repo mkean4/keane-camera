@@ -1,0 +1,10 @@
+{
+  "rules": {
+    "rooms": {
+      "$roomKey": {
+        ".read": "auth != null && auth.token.room === $roomKey",
+        ".write": "auth != null && auth.token.room === $roomKey"
+      }
+    }
+  }
+}
